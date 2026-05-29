@@ -1,16 +1,24 @@
-"""ETL: Blob PDFs -> Doc Intelligence (Markdown) -> chunk -> embed -> Azure AI Search."""
+"""
+ETL pipeline: Azure Blob PDFs -> Document Intelligence -> Azure AI Search.
+
+Flow per PDF:
+  1. Extract   – list blobs, read metadata, download PDF bytes (connection string)
+  2. Transform – Doc Intelligence (Markdown) -> MarkdownHeaderTextSplitter
+  3. Load      – batch embeddings (OpenAI) -> upload to Search index
+
+Run:  python pdf_smart_indexer.py
+"""
 
 import base64
 import logging
 import sys
 import time
-from datetime import datetime, timezone, timedelta
 from typing import Generator
 
-from azure.storage.blob import BlobServiceClient, BlobSasPermissions, generate_blob_sas
+from azure.storage.blob import BlobServiceClient
 from azure.core.credentials import AzureKeyCredential
 from azure.ai.documentintelligence import DocumentIntelligenceClient
-from azure.ai.documentintelligence.models import AnalyzeDocumentRequest, ContentFormat
+from azure.ai.documentintelligence.models import DocumentContentFormat
 from azure.search.documents import SearchClient
 from azure.search.documents.indexes import SearchIndexClient
 from azure.search.documents.indexes.models import (
@@ -38,7 +46,6 @@ log = logging.getLogger(__name__)
 EMBEDDING_DIMENSIONS = 1536
 METADATA_KEYS = ("year", "well_id", "doc_type", "rig_location")
 HEADERS_TO_SPLIT_ON = [("#", "H1"), ("##", "H2"), ("###", "H3")]
-SAS_EXPIRY_HOURS = 2
 
 
 def _safe_id(filename: str, chunk_index: int) -> str:
@@ -50,17 +57,9 @@ def _batched(items: list, size: int) -> Generator[list, None, None]:
         yield items[i : i + size]
 
 
-def _conn_parts() -> dict[str, str]:
-    return dict(part.split("=", 1) for part in config.AZURE_BLOB_CONN_STR.split(";") if "=" in part)
-
-
 def parse_metadata(blob_meta: dict) -> dict:
-    raw_year = blob_meta.get("year")
-    try:
-        year = int(raw_year) if raw_year else None
-    except (ValueError, TypeError):
-        year = None
-    return {"year": year, **{k: blob_meta.get(k) for k in METADATA_KEYS if k != "year"}}
+    """Pass blob metadata through as strings (year stays a string)."""
+    return {k: blob_meta.get(k) for k in METADATA_KEYS}
 
 
 def build_search_fields() -> list:
@@ -75,7 +74,7 @@ def build_search_fields() -> list:
             vector_search_dimensions=EMBEDDING_DIMENSIONS,
             vector_search_profile_name="vector-profile",
         ),
-        SimpleField(name="year", type=SearchFieldDataType.Int32, filterable=True, sortable=True),
+        SimpleField(name="year", type=SearchFieldDataType.String, filterable=True, facetable=True),
         SimpleField(name="well_id", type=SearchFieldDataType.String, filterable=True, facetable=True),
         SimpleField(name="doc_type", type=SearchFieldDataType.String, filterable=True, facetable=True),
         SimpleField(name="rig_location", type=SearchFieldDataType.String, filterable=True, facetable=True),
@@ -83,6 +82,7 @@ def build_search_fields() -> list:
 
 
 def ensure_search_index(index_client: SearchIndexClient) -> None:
+    """Create the index on first run; skip if it already exists."""
     if config.AZURE_SEARCH_INDEX_NAME in [i.name for i in index_client.list_indexes()]:
         log.info("Search index '%s' already exists – skipping creation.", config.AZURE_SEARCH_INDEX_NAME)
         return
@@ -100,40 +100,70 @@ def ensure_search_index(index_client: SearchIndexClient) -> None:
     log.info("Index created successfully.")
 
 
-def iter_blob_sas_urls(blob_service: BlobServiceClient) -> Generator[tuple[str, str, dict], None, None]:
+def iter_blobs(blob_service: BlobServiceClient) -> Generator[tuple[str, dict], None, None]:
     container = blob_service.get_container_client(config.BLOB_CONTAINER_NAME)
-    parts = _conn_parts()
-    account_name, account_key = parts.get("AccountName", ""), parts.get("AccountKey", "")
     log.info("Scanning container '%s' for blobs…", config.BLOB_CONTAINER_NAME)
     blobs = list(container.list_blobs(include=["metadata"]))
     log.info("Found %d blob(s).", len(blobs))
-    expiry = datetime.now(timezone.utc) + timedelta(hours=SAS_EXPIRY_HOURS)
     for blob in blobs:
-        token = generate_blob_sas(
-            account_name=account_name,
-            container_name=config.BLOB_CONTAINER_NAME,
-            blob_name=blob.name,
-            account_key=account_key,
-            permission=BlobSasPermissions(read=True),
-            expiry=expiry,
-        )
-        sas_url = (
-            f"https://{account_name}.blob.core.windows.net"
-            f"/{config.BLOB_CONTAINER_NAME}/{blob.name}?{token}"
-        )
-        yield blob.name, sas_url, blob.metadata or {}
+        yield blob.name, blob.metadata or {}
 
 
-def extract_markdown(doc_client: DocumentIntelligenceClient, sas_url: str, blob_name: str) -> str:
+def download_blob_bytes(blob_service: BlobServiceClient, blob_name: str) -> bytes:
+    container = blob_service.get_container_client(config.BLOB_CONTAINER_NAME)
+    return container.download_blob(blob_name).readall()
+
+
+def extract_markdown(
+    doc_client: DocumentIntelligenceClient,
+    pdf_bytes: bytes,
+    blob_name: str,
+) -> str:
     log.info("  [Doc Intel] Analysing '%s'…", blob_name)
     poller = doc_client.begin_analyze_document(
         model_id="prebuilt-layout",
-        analyze_request=AnalyzeDocumentRequest(url_source=sas_url),
-        output_content_format=ContentFormat.MARKDOWN,
+        body=pdf_bytes,
+        content_type="application/pdf",
+        output_content_format=DocumentContentFormat.MARKDOWN,
     )
     text = poller.result().content or ""
     log.info("  [Doc Intel] Done. Extracted %d characters of Markdown.", len(text))
     return text
+
+
+def _split_oversize_section(text: str, max_chars: int) -> list[str]:
+    """Split a single oversized Markdown section on blank-line boundaries.
+
+    A paragraph or table block (contiguous non-empty lines) is never broken
+    mid-block.  If a single block alone exceeds max_chars it is kept whole
+    and a warning is emitted by the caller.
+    """
+    paragraphs: list[str] = []
+    current_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        if line.strip() == "":
+            if current_lines:
+                paragraphs.append("".join(current_lines))
+                current_lines = []
+        else:
+            current_lines.append(line)
+    if current_lines:
+        paragraphs.append("".join(current_lines))
+
+    sub_chunks: list[str] = []
+    current_chunk: list[str] = []
+    current_len = 0
+    for para in paragraphs:
+        para_len = len(para)
+        if current_chunk and current_len + para_len + 1 > max_chars:
+            sub_chunks.append("\n\n".join(current_chunk))
+            current_chunk = []
+            current_len = 0
+        current_chunk.append(para)
+        current_len += para_len + 1
+    if current_chunk:
+        sub_chunks.append("\n\n".join(current_chunk))
+    return sub_chunks
 
 
 def chunk_markdown(markdown_text: str, blob_name: str, blob_meta: dict) -> list[dict]:
@@ -142,12 +172,32 @@ def chunk_markdown(markdown_text: str, blob_name: str, blob_meta: dict) -> list[
         strip_headers=False,
     )
     meta = parse_metadata(blob_meta)
-    chunks = [
-        {"filename": blob_name, "content": doc.page_content.strip(), "chunk_index": i, **meta}
-        for i, doc in enumerate(splitter.split_text(markdown_text))
+    raw_sections = [
+        doc.page_content.strip()
+        for doc in splitter.split_text(markdown_text)
         if doc.page_content.strip()
     ]
-    log.info("  [Chunker] '%s' → %d chunk(s) after Markdown splitting.", blob_name, len(chunks))
+
+    final_texts: list[str] = []
+    for section in raw_sections:
+        if len(section) <= config.MAX_CHUNK_CHARS:
+            final_texts.append(section)
+        else:
+            sub = _split_oversize_section(section, config.MAX_CHUNK_CHARS)
+            for piece in sub:
+                if len(piece) > config.MAX_CHUNK_CHARS:
+                    log.warning(
+                        "  [Chunker] '%s': single block (%d chars) exceeds MAX_CHUNK_CHARS=%d"
+                        " — keeping whole to preserve table integrity.",
+                        blob_name, len(piece), config.MAX_CHUNK_CHARS,
+                    )
+                final_texts.append(piece)
+
+    chunks = [
+        {"filename": blob_name, "content": text, "chunk_index": i, **meta}
+        for i, text in enumerate(final_texts)
+    ]
+    log.info("  [Chunker] '%s' -> %d chunk(s) after Markdown splitting.", blob_name, len(chunks))
     return chunks
 
 
@@ -231,7 +281,7 @@ def run_pipeline() -> None:
     )
 
     processed = failed = 0
-    for blob_name, sas_url, blob_meta in iter_blob_sas_urls(blob_service):
+    for blob_name, blob_meta in iter_blobs(blob_service):
         log.info("-" * 60)
         log.info("Processing blob: %s", blob_name)
         log.info(
@@ -239,7 +289,8 @@ def run_pipeline() -> None:
             *(blob_meta.get(k) for k in METADATA_KEYS),
         )
         try:
-            markdown = extract_markdown(doc_client, sas_url, blob_name)
+            pdf_bytes = download_blob_bytes(blob_service, blob_name)
+            markdown = extract_markdown(doc_client, pdf_bytes, blob_name)
             if not markdown.strip():
                 log.warning("  No content extracted from '%s'. Skipping.", blob_name)
                 continue

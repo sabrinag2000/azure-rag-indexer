@@ -21,7 +21,7 @@ def _require(name: str) -> str:
     if not value:
         raise ValueError(
             f"Required environment variable '{name}' is missing. "
-            "Check your .env file against .env.example."
+            "Check your .env file."
         )
     return value
 
@@ -45,10 +45,10 @@ AZURE_OPENAI_KEY: str = _require("AZURE_OPENAI_KEY")
 EMBEDDING_DEPLOYMENT: str = _require("EMBEDDING_DEPLOYMENT")
 
 # ── Chunking tunables (safe defaults, override via .env if needed) ─────────────
-# Maximum characters per chunk *after* Markdown header splitting.
-# A second-pass size guard prevents runaway chunks from dense tables.
-CHUNK_SIZE: int = int(os.getenv("CHUNK_SIZE", "2000"))
-CHUNK_OVERLAP: int = int(os.getenv("CHUNK_OVERLAP", "200"))
+# Embedding token-limit safety guard applied after Markdown header splitting.
+# Sections exceeding this are sub-split on paragraph boundaries; tables are never split.
+# 8 000 chars sits safely below text-embedding-ada-002's 8 191-token hard cap.
+MAX_CHUNK_CHARS: int = int(os.getenv("MAX_CHUNK_CHARS", "8000"))
 
 # How many chunks to upload to Azure Search in one batch (max 1 000 per API call)
 UPLOAD_BATCH_SIZE: int = int(os.getenv("UPLOAD_BATCH_SIZE", "100"))

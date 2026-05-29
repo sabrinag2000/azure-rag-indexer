@@ -25,7 +25,7 @@ This pipeline solves that with a two-stage transform:
 │   (year, well_id,           │    (year, well_id, doc_type,
 │    doc_type, rig_location)  │     rig_location per blob)
 └────────────┬────────────────┘
-             │ read-only SAS URL + blob.metadata (2 h expiry)
+             │ connection string + blob.metadata
              ▼
 ┌─────────────────────────────┐
 │  Azure Document Intelligence│  ← prebuilt-layout model
@@ -60,7 +60,7 @@ This pipeline solves that with a two-stage transform:
 
 ```
 azure-rag-indexer/
-├── .env.example          ← credential template (never commit .env)
+├── .env                  ← credentials (never commit — listed in .gitignore)
 ├── requirements.txt      ← all Python dependencies with minimum versions
 ├── config.py             ← loads and validates all environment variables
 └── pdf_smart_indexer.py  ← the main ETL script
@@ -70,10 +70,10 @@ azure-rag-indexer/
 
 | File | Role |
 |---|---|
-| `.env.example` | Template listing every required environment variable with placeholder values. Copy to `.env` and fill in your credentials. |
+| `.env` | Your credentials and optional tuning overrides. Never commit this file. |
 | `requirements.txt` | Pins the Azure SDK, OpenAI, LangChain, and dotenv packages. |
-| `config.py` | Reads variables from `.env` via `python-dotenv`. Raises a clear `ValueError` at startup if any required variable is missing — failures surface immediately, not deep in the pipeline. Also exposes optional tuning constants (`CHUNK_SIZE`, `UPLOAD_BATCH_SIZE`). |
-| `pdf_smart_indexer.py` | Contains five focused functions (`ensure_search_index`, `iter_blob_sas_urls`, `extract_markdown`, `chunk_markdown`, `upload_chunks_to_search`) wired together by the `run_pipeline()` orchestrator. Reads blob metadata during extraction and propagates it to every indexed chunk. |
+| `config.py` | Reads variables from `.env` via `python-dotenv`. Raises a clear `ValueError` at startup if any required variable is missing — failures surface immediately, not deep in the pipeline. Also exposes optional tuning constants (`MAX_CHUNK_CHARS`, `UPLOAD_BATCH_SIZE`, `EMBED_BATCH_SIZE`). |
+| `pdf_smart_indexer.py` | Contains five focused functions (`ensure_search_index`, `iter_blobs`, `extract_markdown`, `chunk_markdown`, `upload_chunks_to_search`) wired together by the `run_pipeline()` orchestrator. Reads blob metadata during extraction and propagates it to every indexed chunk. |
 
 ---
 
@@ -118,14 +118,7 @@ pip install -r requirements.txt
 
 ### 4. Configure credentials
 
-Copy the example file and fill in your real values:
-
-```bash
-copy .env.example .env   # Windows
-# cp .env.example .env   # macOS / Linux
-```
-
-Open `.env` and populate every variable:
+Create a `.env` file in the project folder and populate every variable:
 
 ```dotenv
 # Azure Blob Storage
@@ -222,9 +215,9 @@ These variables can be added to your `.env` to override defaults:
 
 | Variable | Default | Description |
 |---|---|---|
-| `CHUNK_SIZE` | `2000` | Maximum characters per chunk (soft limit via a secondary splitter if needed) |
-| `CHUNK_OVERLAP` | `200` | Overlap in characters between adjacent chunks |
+| `MAX_CHUNK_CHARS` | `8000` | Embedding token-limit safety guard. Sections larger than this are sub-split on paragraph/blank-line boundaries; Markdown tables are never broken across chunks. 8 000 chars sits safely below the `text-embedding-ada-002` hard cap of 8 191 tokens. |
 | `UPLOAD_BATCH_SIZE` | `100` | Documents per Azure Search upload call (max 1 000) |
+| `EMBED_BATCH_SIZE` | `16` | Texts per Azure OpenAI embeddings API call |
 
 To switch to `text-embedding-3-large` (3 072 dimensions), update `EMBEDDING_DEPLOYMENT` in `.env` **and** change `EMBEDDING_DIMENSIONS = 1536` to `3072` in `pdf_smart_indexer.py` before creating the index for the first time.
 
@@ -240,7 +233,7 @@ The index is created automatically on first run with this schema:
 | `filename` | `String` | yes | yes | — | Original blob name |
 | `content` | `String` | — | — | — | Markdown chunk text, full-text searchable (en.microsoft analyser) |
 | `content_vector` | `Collection(Single)` | — | — | — | 1 536-dim HNSW vector for semantic / hybrid search |
-| `year` | `Int32` | yes | — | yes | From blob metadata; supports range filters and `$orderby` |
+| `year` | `String` | yes | yes | — | From blob metadata; use `eq` / `ne` filters (e.g. `year eq '2024'`) |
 | `well_id` | `String` | yes | yes | — | From blob metadata |
 | `doc_type` | `String` | yes | yes | — | From blob metadata |
 | `rig_location` | `String` | yes | yes | — | From blob metadata |
@@ -311,7 +304,7 @@ print(results.get_facets())
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `ValueError: Required environment variable '...' is missing` | `.env` not found or variable typo | Confirm `.env` exists in the same folder and all keys match `.env.example` exactly |
+| `ValueError: Required environment variable '...' is missing` | `.env` not found or variable typo | Confirm `.env` exists in the same folder as `config.py` and all required keys are present |
 | `ResourceNotFoundError` on Blob | Wrong container name or blob path | Check `BLOB_CONTAINER_NAME` and that PDFs are actually uploaded |
 | `AuthenticationError` on Doc Intel | Invalid key or endpoint | Re-copy the key from Azure Portal → Document Intelligence → Keys and Endpoint |
 | Empty Markdown extracted | Scanned / image-only PDF with no OCR | Document Intelligence handles OCR automatically with `prebuilt-layout`; ensure the resource tier is S0 or higher |

@@ -1,0 +1,13 @@
+# Azure SDKs
+azure-storage-blob>=12.19.0
+azure-ai-documentintelligence>=1.0.0
+azure-search-documents>=11.4.0
+
+# OpenAI
+openai>=1.30.0
+
+# Environment & utilities
+python-dotenv>=1.0.0
+
+# LangChain text splitters (Markdown-aware chunking)
+langchain-text-splitters>=0.2.0

@@ -142,6 +142,11 @@ def ensure_search_index() -> None:
             vector_search_dimensions=EMBEDDING_DIMENSIONS,
             vector_search_profile_name="vector-profile",
         ),
+        # ── Blob metadata fields (filterable / facetable for query-time filtering) ──
+        SimpleField(name="year",         type=SearchFieldDataType.Int32,  filterable=True, sortable=True),
+        SimpleField(name="well_id",      type=SearchFieldDataType.String, filterable=True, facetable=True),
+        SimpleField(name="doc_type",     type=SearchFieldDataType.String, filterable=True, facetable=True),
+        SimpleField(name="rig_location", type=SearchFieldDataType.String, filterable=True, facetable=True),
     ]
 
     index = SearchIndex(
@@ -157,10 +162,13 @@ def ensure_search_index() -> None:
 # Step 1 – Extract: enumerate blobs and generate SAS URLs
 # ══════════════════════════════════════════════════════════════════════════════
 
-def iter_blob_sas_urls() -> Generator[tuple[str, str], None, None]:
+def iter_blob_sas_urls() -> Generator[tuple[str, str, dict], None, None]:
     """
-    Connect to the configured Blob container and yield (blob_name, sas_url)
-    pairs for every blob found.
+    Connect to the configured Blob container and yield
+    (blob_name, sas_url, blob_meta) triples for every blob found.
+
+    blob_meta is a plain dict[str, str] of the blob's user-defined metadata
+    (year, well_id, doc_type, rig_location).  Missing keys return None later.
 
     The SAS token is valid for 2 hours – long enough for Document Intelligence
     to fetch the document asynchronously.
@@ -179,7 +187,8 @@ def iter_blob_sas_urls() -> Generator[tuple[str, str], None, None]:
     account_key = conn_parts.get("AccountKey", "")
 
     log.info("Scanning container '%s' for blobs…", config.BLOB_CONTAINER_NAME)
-    blobs = list(container_client.list_blobs())
+    # include=["metadata"] populates blob.metadata with user-defined key/value pairs
+    blobs = list(container_client.list_blobs(include=["metadata"]))
     log.info("Found %d blob(s).", len(blobs))
 
     expiry = datetime.now(timezone.utc) + timedelta(hours=2)
@@ -198,7 +207,8 @@ def iter_blob_sas_urls() -> Generator[tuple[str, str], None, None]:
             f"https://{account_name}.blob.core.windows.net"
             f"/{config.BLOB_CONTAINER_NAME}/{blob_name}?{sas_token}"
         )
-        yield blob_name, sas_url
+        blob_meta: dict = blob.metadata or {}
+        yield blob_name, sas_url, blob_meta
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -241,7 +251,7 @@ def extract_markdown(sas_url: str, blob_name: str) -> str:
     return markdown_text
 
 
-def chunk_markdown(markdown_text: str, blob_name: str) -> list[dict]:
+def chunk_markdown(markdown_text: str, blob_name: str, blob_meta: dict) -> list[dict]:
     """
     Split the Markdown document into semantic chunks using LangChain's
     MarkdownHeaderTextSplitter.
@@ -255,8 +265,10 @@ def chunk_markdown(markdown_text: str, blob_name: str) -> list[dict]:
       table travels with its parent heading.
     • The header metadata returned by the splitter is prepended back to the
       chunk content so the chunk is self-contained for embedding quality.
+    • Blob metadata (year, well_id, doc_type, rig_location) is stamped onto
+      every chunk so it flows through to the Search index as filter fields.
 
-    Returns a list of dicts: {"filename": ..., "content": ..., "chunk_index": ...}
+    Returns a list of dicts with content, chunk_index, and all metadata fields.
     """
     headers_to_split_on = [
         ("#", "H1"),
@@ -273,6 +285,14 @@ def chunk_markdown(markdown_text: str, blob_name: str) -> list[dict]:
 
     raw_chunks = splitter.split_text(markdown_text)
 
+    # Cast year to int; blob metadata values are always strings.
+    # If the field is absent or non-numeric, store None (Search accepts null).
+    raw_year = blob_meta.get("year")
+    try:
+        year_value: int | None = int(raw_year) if raw_year else None
+    except (ValueError, TypeError):
+        year_value = None
+
     chunks: list[dict] = []
     for idx, doc in enumerate(raw_chunks):
         # doc.page_content is the Markdown text of this chunk (including its header).
@@ -283,9 +303,13 @@ def chunk_markdown(markdown_text: str, blob_name: str) -> list[dict]:
 
         chunks.append(
             {
-                "filename": blob_name,
-                "content": chunk_text,
-                "chunk_index": idx,
+                "filename":     blob_name,
+                "content":      chunk_text,
+                "chunk_index":  idx,
+                "year":         year_value,
+                "well_id":      blob_meta.get("well_id"),
+                "doc_type":     blob_meta.get("doc_type"),
+                "rig_location": blob_meta.get("rig_location"),
             }
         )
 
@@ -350,10 +374,14 @@ def upload_chunks_to_search(
 
         documents.append(
             {
-                "id": _safe_id(chunk["filename"], chunk["chunk_index"]),
-                "filename": chunk["filename"],
-                "content": chunk["content"],
+                "id":             _safe_id(chunk["filename"], chunk["chunk_index"]),
+                "filename":       chunk["filename"],
+                "content":        chunk["content"],
                 "content_vector": vector,
+                "year":           chunk.get("year"),
+                "well_id":        chunk.get("well_id"),
+                "doc_type":       chunk.get("doc_type"),
+                "rig_location":   chunk.get("rig_location"),
             }
         )
 
@@ -415,9 +443,14 @@ def run_pipeline() -> None:
     processed = 0
     failed = 0
 
-    for blob_name, sas_url in iter_blob_sas_urls():
+    for blob_name, sas_url, blob_meta in iter_blob_sas_urls():
         log.info("-" * 60)
         log.info("Processing blob: %s", blob_name)
+        log.info(
+            "  Metadata: year=%s  well_id=%s  doc_type=%s  rig_location=%s",
+            blob_meta.get("year"), blob_meta.get("well_id"),
+            blob_meta.get("doc_type"), blob_meta.get("rig_location"),
+        )
 
         try:
             # Step 1: Extract – already done by iter_blob_sas_urls (SAS URL ready)
@@ -429,8 +462,8 @@ def run_pipeline() -> None:
                 log.warning("  No content extracted from '%s'. Skipping.", blob_name)
                 continue
 
-            # Step 2b: Markdown → semantic chunks
-            chunks = chunk_markdown(markdown_text, blob_name)
+            # Step 2b: Markdown → semantic chunks (metadata propagated to every chunk)
+            chunks = chunk_markdown(markdown_text, blob_name, blob_meta)
 
             if not chunks:
                 log.warning("  No chunks produced for '%s'. Skipping.", blob_name)

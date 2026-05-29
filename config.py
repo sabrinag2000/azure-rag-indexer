@@ -52,3 +52,6 @@ CHUNK_OVERLAP: int = int(os.getenv("CHUNK_OVERLAP", "200"))
 
 # How many chunks to upload to Azure Search in one batch (max 1 000 per API call)
 UPLOAD_BATCH_SIZE: int = int(os.getenv("UPLOAD_BATCH_SIZE", "100"))
+
+# Texts per Azure OpenAI embeddings API call
+EMBED_BATCH_SIZE: int = int(os.getenv("EMBED_BATCH_SIZE", "16"))

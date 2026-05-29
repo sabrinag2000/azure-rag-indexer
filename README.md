@@ -2,6 +2,8 @@
 
 An end-to-end Python ETL pipeline that ingests engineering PDF documents from **Azure Blob Storage**, extracts their content (including complex geological tables) using **Azure Document Intelligence**, chunks the output intelligently with a Markdown-aware splitter, and indexes the resulting vectors into **Azure AI Search** for hybrid RAG (Retrieval-Augmented Generation) queries.
 
+Each indexed chunk also carries **blob metadata** (`year`, `well_id`, `doc_type`, `rig_location`) as filterable fields, so you can narrow search results at query time — for example, only drilling reports from a specific well in 2024.
+
 ---
 
 ## Why this pipeline exists
@@ -19,10 +21,11 @@ This pipeline solves that with a two-stage transform:
 
 ```
 ┌─────────────────────────────┐
-│   Azure Blob Storage        │  ← your PDF documents live here
-│   (container of PDFs)       │
+│   Azure Blob Storage        │  ← PDFs + user metadata
+│   (year, well_id,           │    (year, well_id, doc_type,
+│    doc_type, rig_location)  │     rig_location per blob)
 └────────────┬────────────────┘
-             │ read-only SAS URL (2 h expiry)
+             │ read-only SAS URL + blob.metadata (2 h expiry)
              ▼
 ┌─────────────────────────────┐
 │  Azure Document Intelligence│  ← prebuilt-layout model
@@ -36,7 +39,7 @@ This pipeline solves that with a two-stage transform:
 │  (LangChain)                │    tables are NEVER split
 │  strip_headers=False        │    headings kept for context
 └────────────┬────────────────┘
-             │ list of Markdown chunks
+             │ Markdown chunks + metadata stamped on each chunk
              ▼
 ┌─────────────────────────────┐
 │  Azure OpenAI Embeddings    │  ← text-embedding-ada-002
@@ -46,7 +49,8 @@ This pipeline solves that with a two-stage transform:
              ▼
 ┌─────────────────────────────┐
 │  Azure AI Search            │  ← HNSW vector index
-│  (hybrid keyword + vector)  │    auto-created on first run
+│  (hybrid keyword + vector)  │    + filterable metadata fields
+│                             │    auto-created on first run
 └─────────────────────────────┘
 ```
 
@@ -69,7 +73,7 @@ azure-rag-indexer/
 | `.env.example` | Template listing every required environment variable with placeholder values. Copy to `.env` and fill in your credentials. |
 | `requirements.txt` | Pins the Azure SDK, OpenAI, LangChain, and dotenv packages. |
 | `config.py` | Reads variables from `.env` via `python-dotenv`. Raises a clear `ValueError` at startup if any required variable is missing — failures surface immediately, not deep in the pipeline. Also exposes optional tuning constants (`CHUNK_SIZE`, `UPLOAD_BATCH_SIZE`). |
-| `pdf_smart_indexer.py` | Contains five focused functions (`ensure_search_index`, `iter_blob_sas_urls`, `extract_markdown`, `chunk_markdown`, `upload_chunks_to_search`) wired together by the `run_pipeline()` orchestrator. |
+| `pdf_smart_indexer.py` | Contains five focused functions (`ensure_search_index`, `iter_blob_sas_urls`, `extract_markdown`, `chunk_markdown`, `upload_chunks_to_search`) wired together by the `run_pipeline()` orchestrator. Reads blob metadata during extraction and propagates it to every indexed chunk. |
 
 ---
 
@@ -149,6 +153,33 @@ EMBEDDING_DEPLOYMENT="text-embedding-ada-002"
 
 Place all engineering PDF documents into the container specified by `BLOB_CONTAINER_NAME`. Nested folders (virtual directories) are supported — blob names are base64-encoded in the search index key, so any path is safe.
 
+### 6. Set blob metadata on each PDF
+
+The pipeline reads **user-defined blob metadata** and copies it onto every chunk indexed for that PDF. Set these four keys on each blob before running the indexer:
+
+| Metadata key | Type | Example | Purpose |
+|---|---|---|---|
+| `year` | string (cast to int) | `"2024"` | Filter and sort by document year |
+| `well_id` | string | `"WL-042"` | Filter by well identifier |
+| `doc_type` | string | `"drilling_report"` | Filter by document category |
+| `rig_location` | string | `"Permian Basin"` | Filter by geographic / rig area |
+
+**Azure Portal:** open the blob → **Metadata** → add each key/value pair.
+
+**Azure CLI example:**
+
+```bash
+az storage blob metadata update \
+  --account-name <account> \
+  --container-name your-pdf-container \
+  --name well-reports/XY-07_pressure_analysis.pdf \
+  --metadata year=2024 well_id=WL-042 doc_type=drilling_report rig_location="Permian Basin"
+```
+
+**Azure Storage Explorer:** right-click the blob → **Edit Metadata** → add the keys above.
+
+> Blob metadata keys are always lowercase. Values are stored as strings; the pipeline safely casts `year` to an integer. Missing or invalid metadata is stored as `null` in the index — the blob is still indexed, but those filter fields will be empty.
+
 ---
 
 ## Running the pipeline
@@ -168,6 +199,7 @@ Sample console output:
 2026-05-28 19:45:03 [INFO] Found 12 blob(s).
 2026-05-28 19:45:03 [INFO] ------------------------------------------------------------
 2026-05-28 19:45:03 [INFO] Processing blob: well-reports/XY-07_pressure_analysis.pdf
+2026-05-28 19:45:03 [INFO]   Metadata: year=2024  well_id=WL-042  doc_type=drilling_report  rig_location=Permian Basin
 2026-05-28 19:45:04 [INFO]   [Doc Intel] Analysing 'well-reports/XY-07_pressure_analysis.pdf'…
 2026-05-28 19:45:18 [INFO]   [Doc Intel] Done. Extracted 48,302 characters of Markdown.
 2026-05-28 19:45:18 [INFO]   [Chunker] 'well-reports/XY-07_pressure_analysis.pdf' → 34 chunk(s) after Markdown splitting.
@@ -202,12 +234,67 @@ To switch to `text-embedding-3-large` (3 072 dimensions), update `EMBEDDING_DEPL
 
 The index is created automatically on first run with this schema:
 
-| Field | Type | Notes |
-|---|---|---|
-| `id` | `String` (key) | `base64url(filename)_chunkIndex` — URL-safe, unique |
-| `filename` | `String` | Original blob name, filterable / facetable |
-| `content` | `String` | Markdown chunk text, full-text searchable (en.microsoft analyser) |
-| `content_vector` | `Collection(Single)` | 1 536-dim HNSW vector for semantic / hybrid search |
+| Field | Type | filterable | facetable | sortable | Notes |
+|---|---|---|---|---|---|
+| `id` | `String` (key) | yes | — | — | `base64url(filename)_chunkIndex` — URL-safe, unique |
+| `filename` | `String` | yes | yes | — | Original blob name |
+| `content` | `String` | — | — | — | Markdown chunk text, full-text searchable (en.microsoft analyser) |
+| `content_vector` | `Collection(Single)` | — | — | — | 1 536-dim HNSW vector for semantic / hybrid search |
+| `year` | `Int32` | yes | — | yes | From blob metadata; supports range filters and `$orderby` |
+| `well_id` | `String` | yes | yes | — | From blob metadata |
+| `doc_type` | `String` | yes | yes | — | From blob metadata |
+| `rig_location` | `String` | yes | yes | — | From blob metadata |
+
+---
+
+## Query-time filtering
+
+Once documents are indexed, use Azure AI Search `$filter` and `$orderby` to narrow results before or alongside vector search. Every chunk from the same PDF carries the same metadata values.
+
+**Example OData filters:**
+
+```
+$filter=doc_type eq 'drilling_report' and year ge 2023
+$filter=well_id eq 'WL-042' and rig_location eq 'Permian Basin'
+$filter=year eq 2024 and doc_type eq 'pressure_analysis'
+$orderby=year desc
+```
+
+**Python SDK example (hybrid search with filter):**
+
+```python
+from azure.search.documents import SearchClient
+from azure.core.credentials import AzureKeyCredential
+
+client = SearchClient(
+    endpoint="<search-endpoint>",
+    index_name="oilgas-docs-index",
+    credential=AzureKeyCredential("<search-key>"),
+)
+
+results = client.search(
+    search_text="formation pressure gradient",
+    filter="well_id eq 'WL-042' and year ge 2023",
+    select=["filename", "content", "well_id", "doc_type", "year", "rig_location"],
+    top=5,
+)
+
+for doc in results:
+    print(doc["filename"], doc.get("well_id"), doc["content"][:200])
+```
+
+**Facets** (for building filter dropdowns in a UI):
+
+```python
+results = client.search(
+    search_text="*",
+    facets=["doc_type", "well_id", "rig_location"],
+    top=0,
+)
+print(results.get_facets())
+```
+
+> If you already created the index before adding metadata support, delete it in Azure Portal and re-run the pipeline so the new fields are included in the schema.
 
 ---
 
@@ -229,3 +316,6 @@ The index is created automatically on first run with this schema:
 | `AuthenticationError` on Doc Intel | Invalid key or endpoint | Re-copy the key from Azure Portal → Document Intelligence → Keys and Endpoint |
 | Empty Markdown extracted | Scanned / image-only PDF with no OCR | Document Intelligence handles OCR automatically with `prebuilt-layout`; ensure the resource tier is S0 or higher |
 | Index dimension mismatch | Switched embedding model after index was created | Delete the index in Azure Portal and re-run to recreate it with the correct dimension |
+| Metadata fields missing in search results | Index created before metadata support was added | Delete the index and re-run the pipeline to recreate it with the full schema |
+| Filters return no results | Blob metadata not set, or key names don't match | Confirm keys are exactly `year`, `well_id`, `doc_type`, `rig_location` (lowercase) on each blob |
+| `year` filter fails | Non-numeric value in blob metadata | Set `year` to a numeric string like `"2024"` |
